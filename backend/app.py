@@ -4,6 +4,7 @@ from dotenv import load_dotenv
 from langchain.chat_models import init_chat_model
 from langgraph.checkpoint.memory import InMemorySaver
 from langchain.agents import create_agent
+from langchain.agents.middleware import ModelRetryMiddleware, ModelFallbackMiddleware
 import assemblyai as aai
 import os
 import re
@@ -12,6 +13,8 @@ import requests
 import tempfile
 import json
 import uuid
+import time
+import threading
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 FRONTEND_DIR = os.path.join(os.path.dirname(BASE_DIR), "frontend")
@@ -38,13 +41,41 @@ model = init_chat_model(
     "google_genai:gemini-2.5-flash",
     api_key=GOOGLE_API_KEY
 )
+# Used when gemini-2.5-flash is overloaded (503) or rate limited
+fallback_model = init_chat_model(
+    "google_genai:gemini-2.5-flash-lite",
+    api_key=GOOGLE_API_KEY
+)
 
-# Interview session state (single-user, in-memory)
-agent = None
-question_count = 0
-current_subject = ""
-thread_id = ""
-interview_complete = False
+
+def agent_middleware():
+    # Fallback is outermost: each model gets retried before switching to the next one
+    return [
+        ModelFallbackMiddleware(fallback_model),
+        ModelRetryMiddleware(max_retries=2, initial_delay=1.5, on_failure="error"),
+    ]
+
+# Interview sessions, keyed by the X-Session-Id header the browser sends.
+# Kept in memory: run a single server process (see render.yaml).
+SESSION_TTL_SECONDS = 2 * 60 * 60
+sessions = {}
+sessions_lock = threading.Lock()
+
+
+def session_id():
+    sid = (request.headers.get("X-Session-Id") or "").strip()
+    return sid[:100] or "default"
+
+
+def get_session():
+    with sessions_lock:
+        now = time.time()
+        for sid in [k for k, v in sessions.items() if now - v["updated"] > SESSION_TTL_SECONDS]:
+            del sessions[sid]
+        sess = sessions.get(session_id())
+        if sess:
+            sess["updated"] = now
+        return sess
 
 INTERVIEW_PROMPT = """You are Natalie, a friendly and conversational interviewer conducting a natural {subject} interview.
 
@@ -74,16 +105,17 @@ FEEDBACK_PROMPT = """Based on our complete interview conversation, provide detai
 
 
 app = Flask(__name__, static_folder=None)
-CORS(app, expose_headers=['X-Question-Number', 'X-Interview-Complete', 'X-Question-Text'])
+allowed_origins = [o.strip() for o in os.getenv("ALLOWED_ORIGINS", "*").split(",") if o.strip()]
+CORS(app, origins=allowed_origins, expose_headers=['X-Question-Number', 'X-Interview-Complete', 'X-Question-Text'])
 
 
 class ServiceError(Exception):
     pass
 
 
-def ask_agent(content):
-    config = {"configurable": {"thread_id": thread_id}}
-    response = agent.invoke({"messages": [{"role": "user", "content": content}]}, config=config)
+def ask_agent(sess, content):
+    config = {"configurable": {"thread_id": sess["thread_id"]}}
+    response = sess["agent"].invoke({"messages": [{"role": "user", "content": content}]}, config=config)
     return response["messages"][-1].text.strip()
 
 
@@ -170,7 +202,10 @@ def handle_unexpected_error(e):
     if isinstance(e, HTTPException):
         return jsonify({"success": False, "error": e.description}), e.code
     app.logger.exception("Unhandled error")
-    return jsonify({"success": False, "error": f"Server error: {e}"}), 500
+    message = str(e)
+    if "503" in message or "UNAVAILABLE" in message or "429" in message or "RESOURCE_EXHAUSTED" in message:
+        return jsonify({"success": False, "error": "The AI service is busy right now. Please try again in a moment."}), 503
+    return jsonify({"success": False, "error": f"Server error: {message[:300]}"}), 500
 
 
 # ---------- Frontend ----------
@@ -189,38 +224,44 @@ def frontend_files(filename):
 
 @app.route("/health")
 def health():
-    return jsonify({"status": "ok", "active_interview": agent is not None, "question": question_count})
+    return jsonify({"status": "ok", "active_sessions": len(sessions)})
 
 
 @app.route("/start-interview", methods=["POST"])
 def start_interview():
-    global question_count, current_subject, agent, thread_id, interview_complete
     data = request.get_json(silent=True) or {}
-    current_subject = data.get("subject") or "Python"
-    question_count = 1
-    interview_complete = False
-    thread_id = f"interview_{uuid.uuid4().hex}"
-    agent = create_agent(
-        model=model,
-        tools=[],
-        system_prompt=INTERVIEW_PROMPT.format(subject=current_subject),
-        checkpointer=InMemorySaver(),
-    )
+    subject = str(data.get("subject") or "Python")[:100]
+    sess = {
+        "subject": subject,
+        "question_count": 1,
+        "complete": False,
+        "thread_id": f"interview_{uuid.uuid4().hex}",
+        "agent": create_agent(
+            model=model,
+            tools=[],
+            system_prompt=INTERVIEW_PROMPT.format(subject=subject),
+            checkpointer=InMemorySaver(),
+            middleware=agent_middleware(),
+        ),
+        "updated": time.time(),
+    }
+    with sessions_lock:
+        sessions[session_id()] = sess
     question = ask_agent(
-        f"Start the interview with a warm greeting and ask the first question about {current_subject}. Keep it SHORT (1-2 sentences)."
+        sess,
+        f"Start the interview with a warm greeting and ask the first question about {subject}. Keep it SHORT (1-2 sentences)."
     )
-    print(f"\n[{current_subject}] [Question {question_count}] {question}")
-    return audio_response(question, {"X-Question-Number": str(question_count)})
+    print(f"\n[{subject}] [Question 1] {question}")
+    return audio_response(question, {"X-Question-Number": "1"})
 
 
 @app.route("/submit-answer", methods=["POST"])
 def submit_answer():
     """Process user's answer and generate next question"""
-    global question_count, interview_complete
-
-    if agent is None:
+    sess = get_session()
+    if sess is None:
         return jsonify({"success": False, "error": "No active interview. Start an interview first."}), 400
-    if interview_complete:
+    if sess["complete"]:
         return jsonify({"success": False, "error": "Interview already complete. Request feedback."}), 400
 
     audio_file = request.files.get("audio")
@@ -239,55 +280,62 @@ def submit_answer():
     if not answer.strip():
         answer = "[The candidate did not give an audible answer]"
 
-    print(f"[Answer {question_count}] {answer}")
+    count = sess["question_count"]
+    print(f"[Answer {count}] {answer}")
 
-    if question_count >= MAX_QUESTIONS:
-        interview_complete = True
+    if count >= MAX_QUESTIONS:
+        sess["complete"] = True
         closing_message = ask_agent(
+            sess,
             f"My answer: {answer}\n\n"
             "That was the final question. Briefly acknowledge my ACTUAL answer and let me know the interview is complete. Keep it SHORT."
         )
         print(f"\n[Closing] {closing_message}")
         return audio_response(closing_message, {"X-Interview-Complete": "true"})
 
-    question_count += 1
-    prompt = f"""My answer to question {question_count - 1}: {answer}
+    count += 1
+    sess["question_count"] = count
+    prompt = f"""My answer to question {count - 1}: {answer}
 
-Now ask question {question_count} of {MAX_QUESTIONS}:
+Now ask question {count} of {MAX_QUESTIONS}:
 1. Briefly acknowledge what I ACTUALLY said (1 sentence) - do NOT assume or make up what I said
 2. Ask your next question that builds on my REAL response (1-2 sentences)
 3. If I said "I don't know", gave no answer, or gave a wrong answer, acknowledge that and ask something simpler
 4. Keep the TOTAL response under 3 sentences
 
 Be conversational but CONCISE."""
-    question = ask_agent(prompt)
-    print(f"\n[Question {question_count}] {question}")
-    return audio_response(question, {"X-Question-Number": str(question_count)})
+    question = ask_agent(sess, prompt)
+    print(f"\n[Question {count}] {question}")
+    return audio_response(question, {"X-Question-Number": str(count)})
 
 
 @app.route("/get-feedback", methods=["POST"])
 def get_feedback():
     """Generate detailed interview feedback"""
-    if agent is None:
+    sess = get_session()
+    if sess is None:
         return jsonify({"success": False, "error": "No interview to review. Start an interview first."}), 400
 
+    subject = sess["subject"]
     text = ask_agent(
-        f"{FEEDBACK_PROMPT}\n\nReview our complete {current_subject} interview conversation and provide detailed feedback."
+        sess,
+        f"{FEEDBACK_PROMPT}\n\nReview our complete {subject} interview conversation and provide detailed feedback."
     )
     print(f"\n[Feedback Generated]\n{text}\n")
     try:
         feedback = parse_feedback_json(text)
     except (json.JSONDecodeError, ValueError):
         feedback = {
-            "subject": current_subject,
+            "subject": subject,
             "candidate_score": 0,
             "feedback": text,
             "areas_of_improvement": "",
         }
-    feedback.setdefault("subject", current_subject)
+    feedback.setdefault("subject", subject)
     return jsonify({"success": True, "feedback": feedback})
 
 
 if __name__ == "__main__":
-    print("Interview Assistant running at http://127.0.0.1:5000")
-    app.run(debug=True, port=5000, threaded=True)
+    port = int(os.getenv("PORT", "5000"))
+    print(f"Interview Assistant running at http://127.0.0.1:{port}")
+    app.run(debug=os.getenv("FLASK_DEBUG", "1") == "1", host="0.0.0.0" if os.getenv("PORT") else "127.0.0.1", port=port, threaded=True)

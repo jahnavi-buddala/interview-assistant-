@@ -6,3 +6,4 @@ assemblyai>=0.40
 langchain>=1.0
 langchain-google-genai>=3.0
 langgraph>=1.0
+gunicorn>=22.0

@@ -1,11 +1,41 @@
 // ========== CONFIG ==========
 
-// When the page is served by the Flask backend, use the same origin.
-// When opened directly (file:// or another dev server), fall back to the local backend.
-const API_BASE =
-    location.protocol.startsWith("http") && location.port === "5000"
-        ? ""
-        : "http://127.0.0.1:5000";
+// - Served by the local Flask backend (port 5000): same origin.
+// - Opened locally another way (file://, localhost dev server): local backend.
+// - Deployed (e.g. Vercel): window.API_BASE_URL from config.js (the Render URL).
+const isLocalPage =
+    location.protocol === "file:" || ["localhost", "127.0.0.1", ""].includes(location.hostname);
+const API_BASE = (() => {
+    if (location.protocol.startsWith("http") && location.port === "5000") return "";
+    if (isLocalPage || !window.API_BASE_URL) return "http://127.0.0.1:5000";
+    return window.API_BASE_URL.replace(/\/+$/, "");
+})();
+
+// Each browser tab gets its own interview session on the server
+const SESSION_ID = (() => {
+    const make = () =>
+        (window.crypto && crypto.randomUUID)
+            ? crypto.randomUUID()
+            : Date.now().toString(36) + Math.random().toString(36).slice(2);
+    try {
+        let id = sessionStorage.getItem("interviewSessionId");
+        if (!id) {
+            id = make();
+            sessionStorage.setItem("interviewSessionId", id);
+        }
+        return id;
+    } catch (e) {
+        return make();
+    }
+})();
+
+function apiFetch(url, options = {}) {
+    const headers = Object.assign({}, options.headers, { "X-Session-Id": SESSION_ID });
+    return fetch(url, Object.assign({}, options, { headers }));
+}
+
+// Free Render instances sleep when idle; start waking it as soon as the page loads.
+fetch(`${API_BASE}/health`).catch(() => {});
 
 const startInterviewApiUrl = `${API_BASE}/start-interview`;
 const submitAnswerApiUrl = `${API_BASE}/submit-answer`;
@@ -457,10 +487,10 @@ async function startInterview() {
     startInterviewBtn.classList.add("hidden");
     recordBtn.classList.remove("hidden");
     recordBtn.disabled = true;
-    setStatus("Connecting to Natalie...");
+    setStatus("Connecting to Natalie... (the first start can take up to a minute)");
 
     try {
-        const response = await fetch(startInterviewApiUrl, {
+        const response = await apiFetch(startInterviewApiUrl, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ subject: currentSubject })
@@ -497,7 +527,7 @@ async function submitAnswer() {
     formData.append("audio", recordedBlob, `answer.${recordedExt}`);
 
     try {
-        const response = await fetch(submitAnswerApiUrl, { method: "POST", body: formData });
+        const response = await apiFetch(submitAnswerApiUrl, { method: "POST", body: formData });
         if (token !== sessionToken) return;
 
         if (!response.ok) throw new Error(await readError(response));
@@ -553,7 +583,7 @@ async function getFeedback() {
     setStatus("Generating feedback...");
 
     try {
-        const response = await fetch(getFeedbackApiUrl, {
+        const response = await apiFetch(getFeedbackApiUrl, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({})
