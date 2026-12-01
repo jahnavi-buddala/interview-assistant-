@@ -336,6 +336,9 @@ def get_feedback():
 
 
 if __name__ == "__main__":
+    hosted = bool(os.getenv("PORT"))  # Render and similar platforms set PORT
     port = int(os.getenv("PORT", "5000"))
-    print(f"Interview Assistant running at http://127.0.0.1:{port}")
-    app.run(debug=os.getenv("FLASK_DEBUG", "1") == "1", host="0.0.0.0" if os.getenv("PORT") else "127.0.0.1", port=port, threaded=True)
+    # Debug mode (auto-reload + debugger) only for local development, never when hosted
+    debug = os.getenv("FLASK_DEBUG", "0" if hosted else "1") == "1"
+    print(f"Interview Assistant running on port {port} (debug={debug})")
+    app.run(debug=debug, host="0.0.0.0" if hosted else "127.0.0.1", port=port, threaded=True)
